@@ -6,12 +6,10 @@ import re
 from dotenv import load_dotenv
 import os
 
-# .env 파일 로드
 load_dotenv()
 
-# GitHub API URL 및 Personal Access Token
-url = "https://api.github.com/repos/xininny/APT_CyberCriminal_Campagin_Collections/contents/README.md"
-token = os.getenv("GITHUB_TOKEN")  # .env에서 불러온 토큰 사용
+url = os.getenv("REPOSITORY_API")
+token = os.getenv("GITHUB_TOKEN") 
 
 last_commit_time = None
 existing_links = []
@@ -19,7 +17,7 @@ existing_links = []
 def extract_links(content):
     pattern = re.compile(r'- (\w+ \d+) - \[(.*?)\]\((.*?)\)')
     links = pattern.findall(content)
-    return links  # [(날짜, 텍스트, URL), ...]
+    return links
 
 def check_readme_update():
     global last_commit_time, existing_links
