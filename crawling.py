@@ -75,7 +75,6 @@ def home():
 
 @app.route('/new-links')
 def get_new_links():
-    """새로 추가된 링크 목록을 JSON으로 반환"""
     return jsonify(new_links_added)
 
 if __name__ == "__main__":
