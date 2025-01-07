@@ -67,8 +67,30 @@ def load_knowledge_base(article):
     return FAISS.load_local(db_path, embeddings, allow_dangerous_deserialization=True)
 
 def extract_links(content):
-    pattern = re.compile(r'\* (\w+ \d+) - \[+([\w\s\[\]]+)\]+\((https?://[^\s)]+)\)')
-    return pattern.findall(content)
+    # 링크와 날짜 추출을 위한 패턴
+    pattern = re.compile(r'\* ([A-Za-z]+\s\d{1,2}) - \[.*?\]\((https?://[^\s)]+)\)')
+    matches = pattern.findall(content)  # 전체 텍스트에서 일괄 추출
+
+    # 연도 초기화
+    year_pattern = re.compile(r'## (\d{4})')
+    current_year = None
+
+    # 첫 번째 연도 찾기
+    year_match = year_pattern.search(content)
+    if year_match:
+        current_year = year_match.group(1)
+
+    links = []  # 링크 저장용 리스트
+
+    # 링크 추가
+    for month_day, url in matches:
+        if current_year:  # 연도가 있는 경우 날짜 조합
+            formatted_date = f"{current_year}-{month_day.replace(' ', '-')}"
+            links.append((formatted_date, url))
+
+    return links
+
+
 
 def extract_cve_using_ioc_parser(text):
     try:
@@ -137,13 +159,15 @@ def process_links(links):
     existing_urls = set(df['Download Url'].dropna()) if not df.empty else set()
 
     for link in links:
-        link_date, _, link_url = link
+        # 언패킹 오류 수정
+        link_date, link_url = link
 
         if link_url in existing_urls:
             print(f"Skipping duplicate URL: {link_url}")
             continue
 
         try:
+            # 데이터 처리
             response = requests.get(link_url)
             if response.status_code == 200:
                 text = response.text
@@ -152,37 +176,30 @@ def process_links(links):
             else:
                 cve_list = "Error retrieving document"
 
-            questions = [
-                "Was zero-day vulnerability used in this attack? Answer with TRUE or FALSE.",  # Zero-Day
-                "What is the name of a threat actor group?",  # Threat Actor
-                "Which countries are associated with the threat actors described in this report?",  # Threat Country
-                "Which countries are being targeted?",  # Victims
-                "What are the initial attack vectors described in this report? Group them into one of followings: Spear Phishing, Phishing, Watering Hole, Credential Reuse, Social Engineering, Exploit Vulnerability, Malicious Documents, Covert Channels, Drive-by Download, Removable Media, Website Equipping, Meta Data Monitoring",  # Initial Vector
-                "Which specific malware, tool names, of software frameworks are used in the attack from this report?",  # Malware
-                "Provide the duration, start date, and end date of the attack.",  # Duration, Start Date, End Date
-                "Identify the targeted sectors in this document. Group them into one of followings: Government and defense agencies, Corporations and Businesses, Defense, Financial institutions (e.g., banks, payment systems), Healthcare (e.g., hospitals, pharmaceutical companies), Energy and utilities (e.g., oil and gas, power grids), Cloud/IoT services (software companies), Manufacturing (e.g., automotive, aerospace), Education and research institutions, Media and entertainment companies, Critical infrastructure (e.g., transportation, communication networks), Non-Governmental Organizations (NGOs) and Nonprofits, Individuals)"  # Target Sectors
-            ]
-
+            # 질문 응답 처리
             answers = []
             for idx, question in enumerate(questions):
                 try:
-                    if idx == 6: 
+                    if idx == 6:  # 타임라인 질문 처리
                         response = llm.invoke(
                             timeline_prompt.format_prompt(timestamps=f"Document at {link_url}", releaseDate=link_date)
                         )
+                        # 날짜 예외 처리
+                        start_date, end_date, duration = "Not specified", "Not specified", "Not specified"
+                        if "," in response:
+                            parts = response.split(', ')
+                            if len(parts) == 3:
+                                start_date, end_date, duration = parts
                     else:
                         response = llm.invoke(
                             general_prompt.format_prompt(context=f"Document at {link_url}", question=question)
                         )
-                    print(f"Gemini Response: {response}") 
                     answers.append(response)
                 except Exception as e:
-                    print(f"Error while processing question '{question}': {e}")
+                    print(f"Error processing question '{question}': {e}")
                     answers.append("Error")
 
-            while len(answers) < len(questions):
-                answers.append("Not specified")
-
+            # 결과 저장
             df = pd.concat(
                 [df, pd.DataFrame({
                     "Date": [link_date],
@@ -195,14 +212,13 @@ def process_links(links):
                     "InitialVector": [answers[4]],
                     "Malware": [answers[5]],
                     "Timeline": [answers[6]],
-                    "Duration": [answers[6]],
-                    "Start Date": [answers[6].split(', ')[0] if "," in answers[6] else "Not specified"],
-                    "End Date": [answers[6].split(', ')[1] if "," in answers[6] else "Not specified"],
+                    "Duration": [duration],
+                    "Start Date": [start_date],
+                    "End Date": [end_date],
                     "Target Sectors": [answers[7]]
                 })],
                 ignore_index=True
             )
-
             existing_urls.add(link_url)
 
         except Exception as e:
@@ -211,7 +227,8 @@ def process_links(links):
     df.to_excel(EXCEL_FILE_PATH, index=False)
 
 def run_scheduler():
-    schedule.every(3000000).seconds.do(check_readme_update)
+    schedule.every().monday.at("00:00").do(check_readme_update)
+
     while True:
         schedule.run_pending()
         time.sleep(1)
@@ -248,5 +265,5 @@ def get_apt_data():
         return jsonify({"error": str(e)}), 500
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), debug=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), debug=True, use_reloader=True)
 
