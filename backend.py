@@ -1,4 +1,4 @@
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 import requests
 import os
 import pandas as pd
@@ -27,10 +27,120 @@ LLM_MODEL = "gemini-1.5-flash-latest"
 EMBEDDING_MODEL = 'models/embedding-001'
 
 EXCEL_FILE_PATH = "APT MAP Data.xlsx"
+ENTRY_COLUMNS = [
+    "Date",
+    "Download Url",
+    "Source",
+    "CVE",
+    "Zero-Day",
+    "Threat Actor",
+    "Threat Country",
+    "Victims",
+    "New Start Date",
+    "New End Date",
+    "Duration",
+    "AttackVector",
+    "Malware",
+    "Target Sectors",
+]
+REQUIRED_ENTRY_COLUMNS = {"Date"}
 
 last_commit_time = None
 existing_links = []
 new_links_added = []
+
+excel_lock = threading.Lock()
+
+
+def read_apt_dataframe():
+    if os.path.exists(EXCEL_FILE_PATH):
+        df = pd.read_excel(EXCEL_FILE_PATH)
+    else:
+        df = pd.DataFrame(columns=ENTRY_COLUMNS)
+
+    for column in ENTRY_COLUMNS:
+        if column not in df.columns:
+            df[column] = ""
+
+    ordered_columns = ENTRY_COLUMNS + [column for column in df.columns if column not in ENTRY_COLUMNS]
+    return df[ordered_columns]
+
+
+def write_apt_dataframe(df):
+    df.to_excel(EXCEL_FILE_PATH, index=False)
+
+
+def normalize_cell(value):
+    if pd.isna(value):
+        return ""
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d")
+    return value
+
+
+def dataframe_to_records(df, include_id=False):
+    normalized_df = df.apply(lambda column: column.map(normalize_cell))
+    records = normalized_df.to_dict(orient="records")
+    if include_id:
+        for index, record in enumerate(records):
+            record["id"] = str(index)
+    return records
+
+
+def get_entry_index(entry_id, df):
+    try:
+        index = int(entry_id)
+    except (TypeError, ValueError):
+        return None
+
+    if index < 0 or index >= len(df):
+        return None
+    return index
+
+
+def validate_entry_payload(payload, partial=False):
+    if not isinstance(payload, dict):
+        return None, "Request body must be a JSON object."
+
+    allowed_columns = set(ENTRY_COLUMNS)
+    unknown_columns = [column for column in payload.keys() if column not in allowed_columns]
+    if unknown_columns:
+        return None, f"Unknown columns: {', '.join(unknown_columns)}"
+
+    cleaned = {}
+    for column in ENTRY_COLUMNS:
+        if column in payload:
+            value = payload[column]
+            if column in REQUIRED_ENTRY_COLUMNS:
+                cleaned[column] = "" if value is None else str(value).strip()
+            else:
+                cleaned[column] = "N/A" if value is None or str(value).strip() == "" else value
+        elif not partial:
+            cleaned[column] = "N/A" if column not in REQUIRED_ENTRY_COLUMNS else ""
+
+    date_value = cleaned.get("Date")
+    if not partial or date_value:
+        if not date_value:
+            return None, "Date is required."
+        parsed_date = pd.to_datetime(date_value, errors="coerce")
+        if pd.isna(parsed_date):
+            return None, "Date must be a valid date."
+        cleaned["Date"] = parsed_date.strftime("%Y-%m-%d")
+
+    return cleaned, None
+
+
+def validate_delete_admin(payload):
+    expected_token = os.getenv("DELETE_ADMIN_TOKEN") or os.getenv("ADMIN_API_KEY")
+    if not expected_token:
+        return jsonify({"error": "Delete admin token is not configured on the backend."}), 403
+
+    provided_token = payload.get("adminToken") or request.headers.get("X-Delete-Admin-Token", "")
+    if provided_token != expected_token:
+        return jsonify({"error": "A valid admin token is required to delete entries."}), 401
+
+    return None
+
 
 def load_general_prompt():
     prompt = """You are an experienced security engineer analyzing the security articles describing cases of APT attacks. \n    You need to answer the questions in the scope of the provided file as precise, accurate and short as possible.\n    For each question just give me the answers straight without additional explanation of it. \n    If the information is not mentioned answer with \"Not mentioned\". \n    Given below are the contents of the file and question of the user.\n    context = {context}\n    question = {question}\n    """
@@ -149,12 +259,7 @@ def process_links(links):
     general_prompt = load_general_prompt()
     timeline_prompt = load_timeline_prompt()
 
-    if os.path.exists(EXCEL_FILE_PATH):
-        df = pd.read_excel(EXCEL_FILE_PATH)
-    else:
-        df = pd.DataFrame(columns=["Date", "Download Url", "CVE", "Zero-Day", "Threat Actor", 
-                                   "Threat Country", "Victims", "InitialVector", "Malware", 
-                                   "Timeline", "Duration", "Start Date", "End Date", "Target Sectors"])
+    df = read_apt_dataframe()
 
     existing_urls = set(df['Download Url'].dropna()) if not df.empty else set()
 
@@ -209,12 +314,12 @@ def process_links(links):
                     "Threat Actor": [answers[1]],
                     "Threat Country": [answers[2]],
                     "Victims": [answers[3]],
-                    "InitialVector": [answers[4]],
+                    "AttackVector": [answers[4]],
                     "Malware": [answers[5]],
                     "Timeline": [answers[6]],
                     "Duration": [duration],
-                    "Start Date": [start_date],
-                    "End Date": [end_date],
+                    "New Start Date": [start_date],
+                    "New End Date": [end_date],
                     "Target Sectors": [answers[7]]
                 })],
                 ignore_index=True
@@ -224,7 +329,8 @@ def process_links(links):
         except Exception as e:
             print(f"Failed to process link {link_url}: {e}")
 
-    df.to_excel(EXCEL_FILE_PATH, index=False)
+    with excel_lock:
+        write_apt_dataframe(df)
 
 def run_scheduler():
     schedule.every().monday.at("00:00").do(check_readme_update)
@@ -247,20 +353,82 @@ def home():
 def get_data():
     return jsonify({"message": f"Excel file available at {EXCEL_FILE_PATH}"})
 
-@app.route('/get-apt-data', methods=['GET'])
+@app.route('/get-apt-data', methods=['GET', 'POST', 'PUT', 'DELETE'])
 def get_apt_data():
     try:
-        df = pd.read_excel(EXCEL_FILE_PATH)
-        
-        df = df.fillna('N/A')
-        
-        if 'Zero-Day' in df.columns:
-            df['Zero-Day'] = df['Zero-Day'].apply(
-                lambda x: True if x == 1 else (False if x == 0 else x)
-            )
-        
-        data = df.to_dict(orient='records')
-        return jsonify(data), 200
+        if request.method == 'GET':
+            with excel_lock:
+                df = read_apt_dataframe()
+
+            df = df.fillna('N/A')
+
+            if 'Zero-Day' in df.columns:
+                df['Zero-Day'] = df['Zero-Day'].apply(
+                    lambda x: True if x == 1 else (False if x == 0 else x)
+                )
+
+            data = dataframe_to_records(df)
+            return jsonify(data), 200
+
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+
+        if request.method == 'POST':
+            entry_payload = payload.get("entry", payload)
+            entry, error = validate_entry_payload(entry_payload)
+            if error:
+                return jsonify({"error": error}), 400
+
+            with excel_lock:
+                df = read_apt_dataframe()
+                df = pd.concat([df, pd.DataFrame([entry], columns=ENTRY_COLUMNS)], ignore_index=True)
+                write_apt_dataframe(df)
+                created_entry = dataframe_to_records(df.tail(1), include_id=True)[0]
+                created_entry["id"] = str(len(df) - 1)
+
+            return jsonify(created_entry), 201
+
+        entry_id = payload.get("id")
+
+        if request.method == 'PUT':
+            entry_payload = payload.get("entry", {key: value for key, value in payload.items() if key != "id"})
+            entry, error = validate_entry_payload(entry_payload, partial=True)
+            if error:
+                return jsonify({"error": error}), 400
+
+            with excel_lock:
+                df = read_apt_dataframe()
+                index = get_entry_index(entry_id, df)
+                if index is None:
+                    return jsonify({"error": "Entry not found."}), 404
+
+                for column, value in entry.items():
+                    df.at[index, column] = value
+
+                write_apt_dataframe(df)
+                updated_entry = dataframe_to_records(df.iloc[[index]], include_id=True)[0]
+                updated_entry["id"] = str(index)
+
+            return jsonify(updated_entry), 200
+
+        if request.method == 'DELETE':
+            admin_error = validate_delete_admin(payload)
+            if admin_error is not None:
+                return admin_error
+
+            with excel_lock:
+                df = read_apt_dataframe()
+                index = get_entry_index(entry_id, df)
+                if index is None:
+                    return jsonify({"error": "Entry not found."}), 404
+
+                df = df.drop(index=index).reset_index(drop=True)
+                write_apt_dataframe(df)
+
+            return jsonify({"message": "Entry deleted."}), 200
+
+        return jsonify({"error": "Method not allowed."}), 405
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
