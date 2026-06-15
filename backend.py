@@ -44,6 +44,17 @@ ENTRY_COLUMNS = [
     "Target Sectors",
 ]
 REQUIRED_ENTRY_COLUMNS = {"Date"}
+TIMELINE_QUESTION_INDEX = 6
+AUTOMATION_QUESTIONS = [
+    "Was a zero-day vulnerability used in this attack? Answer with TRUE or FALSE.",
+    "What is the name of the threat actor group?",
+    "Which country is the threat actor attributed to?",
+    "Which countries, organizations, or groups were targeted?",
+    "What are the initial attack vectors described in this report?",
+    "Which specific malware, tool names, or software frameworks are used in this attack?",
+    "Identify the start date, end date, and total duration of the attack timeline.",
+    "Identify the targeted sectors in this document.",
+]
 
 last_commit_time = None
 existing_links = []
@@ -165,6 +176,22 @@ def load_timeline_prompt():
     """
     return ChatPromptTemplate.from_template(prompt)
 
+def llm_response_text(response):
+    return response.content if hasattr(response, "content") else str(response)
+
+def parse_timeline_response(response_text):
+    text = llm_response_text(response_text)
+
+    def extract_value(label):
+        match = re.search(rf"{label}:\s*(.+)", text, re.IGNORECASE)
+        return match.group(1).strip() if match else "Not specified"
+
+    return {
+        "start_date": extract_value("Start Date"),
+        "end_date": extract_value("End Date"),
+        "duration": extract_value("Total Duration"),
+    }
+
 def load_llm():
     return GoogleGenerativeAI(
         model=LLM_MODEL,
@@ -283,22 +310,23 @@ def process_links(links):
 
             # 질문 응답 처리
             answers = []
-            for idx, question in enumerate(questions):
+            start_date, end_date, duration = "Not specified", "Not specified", "Not specified"
+            for idx, question in enumerate(AUTOMATION_QUESTIONS):
                 try:
-                    if idx == 6:  # 타임라인 질문 처리
-                        response = llm.invoke(
-                            timeline_prompt.format_prompt(timestamps=f"Document at {link_url}", releaseDate=link_date)
+                    if idx == TIMELINE_QUESTION_INDEX:
+                        raw_response = llm.invoke(
+                            timeline_prompt.format_prompt(timestamps=text, releaseDate=link_date)
                         )
-                        # 날짜 예외 처리
-                        start_date, end_date, duration = "Not specified", "Not specified", "Not specified"
-                        if "," in response:
-                            parts = response.split(', ')
-                            if len(parts) == 3:
-                                start_date, end_date, duration = parts
+                        response = llm_response_text(raw_response)
+                        timeline = parse_timeline_response(response)
+                        start_date = timeline["start_date"]
+                        end_date = timeline["end_date"]
+                        duration = timeline["duration"]
                     else:
-                        response = llm.invoke(
-                            general_prompt.format_prompt(context=f"Document at {link_url}", question=question)
+                        raw_response = llm.invoke(
+                            general_prompt.format_prompt(context=text, question=question)
                         )
+                        response = llm_response_text(raw_response)
                     answers.append(response)
                 except Exception as e:
                     print(f"Error processing question '{question}': {e}")
