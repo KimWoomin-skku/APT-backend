@@ -8,8 +8,7 @@ import uuid
 import threading
 import schedule
 import time
-import anthropic
-from urllib.parse import urlparse
+import subprocess
 import pandas as pd
 from langchain_google_genai import GoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain.prompts import ChatPromptTemplate
@@ -499,7 +498,7 @@ def _clean_value(val, fallback="N/A"):
     return fallback if s.lower() in ("", "none", "null") else s
 
 
-def run_claude_job(job_id, api_key):
+def run_claude_job(job_id):
     try:
         with excel_lock:
             df = read_apt_dataframe()
@@ -558,17 +557,21 @@ def run_claude_job(job_id, api_key):
         - Output the complete JSON array inside <json> ... </json> tags at the end
         """
 
-        client = anthropic.Anthropic(api_key=api_key)
-        message = client.messages.create(
-            model="claude-opus-4-8",
-            max_tokens=8192,
-            messages=[{"role": "user", "content": search_prompt}],
-            tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 15}],
+        result = subprocess.run(
+            ["claude", "-p", search_prompt, "--allowedTools", "WebSearch,WebFetch"],
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
 
-        response_text = "".join(
-            block.text for block in message.content if hasattr(block, "text")
-        )
+        if result.returncode != 0:
+            claude_jobs[job_id] = {
+                "status": "error",
+                "error": result.stderr.strip() or "Claude Code returned a non-zero exit code.",
+            }
+            return
+
+        response_text = result.stdout
 
         json_match = re.search(r"<json>(.*?)</json>", response_text, re.DOTALL)
         if json_match:
@@ -685,36 +688,26 @@ def run_claude_job(job_id, api_key):
             "entries": added_entries,
         }
 
-    except anthropic.AuthenticationError:
+    except subprocess.TimeoutExpired:
         claude_jobs[job_id] = {
             "status": "error",
-            "error": "Invalid Claude API key. Please check your API key and try again.",
+            "error": "Claude Code timed out after 5 minutes. Try again.",
         }
-    except anthropic.RateLimitError:
+    except FileNotFoundError:
         claude_jobs[job_id] = {
             "status": "error",
-            "error": "Claude API rate limit exceeded. Please try again later.",
+            "error": "Claude Code CLI not found. Make sure `claude` is installed and on PATH.",
         }
-    except anthropic.APIError as e:
-        claude_jobs[job_id] = {"status": "error", "error": f"Claude API error: {str(e)}"}
     except Exception as e:
         claude_jobs[job_id] = {"status": "error", "error": str(e)}
 
 
 @app.route('/run-claude', methods=['POST'])
 def run_claude_start():
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict):
-        return jsonify({"error": "Request body must be a JSON object."}), 400
-
-    api_key = (payload.get("apiKey") or "").strip()
-    if not api_key:
-        return jsonify({"error": "Claude API key is required."}), 400
-
     job_id = str(uuid.uuid4())
     claude_jobs[job_id] = {"status": "running"}
 
-    thread = threading.Thread(target=run_claude_job, args=(job_id, api_key))
+    thread = threading.Thread(target=run_claude_job, args=(job_id,))
     thread.daemon = True
     thread.start()
 
