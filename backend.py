@@ -529,7 +529,7 @@ def run_claude_job(job_id, api_key):
         IMPORTANT — the following report URLs are already in the database. Do NOT include any of these in your results:
         {existing_urls_list}
 
-        For each relevant APT technical report you find (aim for 10-15 reports), extract the following structured information.
+        For each relevant APT technical report you find (aim for 2 reports only), extract the following structured information.
 
         After completing all your searches, output your findings as a JSON array wrapped in <json> tags at the very end of your response. For each technical report you should identify the following properties:
 
