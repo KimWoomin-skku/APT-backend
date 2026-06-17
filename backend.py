@@ -1,12 +1,16 @@
 from flask import Flask, jsonify, request
 import requests
 import os
-import pandas as pd
+import json
+import re
+import base64
+import uuid
 import threading
 import schedule
 import time
-import re
-import base64
+import anthropic
+from urllib.parse import urlparse
+import pandas as pd
 from langchain_google_genai import GoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -27,6 +31,7 @@ LLM_MODEL = "gemini-1.5-flash-latest"
 EMBEDDING_MODEL = 'models/embedding-001'
 
 EXCEL_FILE_PATH = "APT MAP Data.xlsx"
+THREAT_COUNTRY_FILE = "Threat Country.xlsx"
 ENTRY_COLUMNS = [
     "Date",
     "Download Url",
@@ -59,6 +64,35 @@ AUTOMATION_QUESTIONS = [
 last_commit_time = None
 existing_links = []
 new_links_added = []
+claude_jobs = {}
+
+
+def load_threat_actor_lookup():
+    """Build a dict: normalised_name -> (primary_name, country_code)
+    covering both the Threat Actor column and every alias in Other Names."""
+    lookup = {}
+    try:
+        df = pd.read_excel(THREAT_COUNTRY_FILE)
+        for _, row in df.iterrows():
+            primary = str(row.get("Threat Actor") or "").strip()
+            country = str(row.get("Country") or "").strip()
+            if not primary or primary.lower() == "nan":
+                continue
+            country = country if country and country.lower() != "nan" else "N/A"
+            lookup[primary.lower()] = (primary, country)
+
+            other = str(row.get("Other Names") or "")
+            if other and other.lower() != "nan":
+                for alias in other.split(","):
+                    alias = alias.strip()
+                    if alias:
+                        lookup[alias.lower()] = (primary, country)
+    except Exception as e:
+        print(f"Warning: could not load {THREAT_COUNTRY_FILE}: {e}")
+    return lookup
+
+
+threat_actor_lookup = load_threat_actor_lookup()
 
 excel_lock = threading.Lock()
 
@@ -459,6 +493,241 @@ def get_apt_data():
         return jsonify({"error": "Method not allowed."}), 405
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+def _clean_value(val, fallback="N/A"):
+    s = str(val).strip() if val is not None else ""
+    return fallback if s.lower() in ("", "none", "null") else s
+
+
+def run_claude_job(job_id, api_key):
+    try:
+        with excel_lock:
+            df = read_apt_dataframe()
+
+        existing_urls = set(df["Download Url"].dropna().astype(str))
+
+        latest_date = "2025-01-01"
+        existing_actors_dates = set()
+        if not df.empty:
+            dates = pd.to_datetime(df["Date"], errors="coerce").dropna()
+            if not dates.empty:
+                latest_date = dates.max().strftime("%Y-%m-%d")
+            for _, row in df.iterrows():
+                actor = str(row.get("Threat Actor", "") or "").strip().lower()
+                date = str(row.get("Date", "") or "").strip()
+                if actor and actor not in ("n/a", "not mentioned") and date:
+                    existing_actors_dates.add((actor, date[:7]))  # match on actor + YYYY-MM
+
+        existing_urls_list = "\n".join(f"- {u}" for u in sorted(existing_urls)) if existing_urls else "  (none yet)"
+
+        search_prompt = f"""
+        You are a cybersecurity analyst specializing in APT (Advanced Persistent Threat) intelligence.
+
+        Search the web for APT attack technical reports published AFTER {latest_date}. 
+        Look for detailed threat intelligence reports from reliables sources like Mandiant, CrowdStrike, Securelist (Kaspersky), ESET, Microsoft Security Blog, Palo Alto, and other reputable cybersecurity vendors.
+
+        IMPORTANT — the following report URLs are already in the database. Do NOT include any of these in your results:
+        {existing_urls_list}
+
+        For each relevant APT technical report you find (aim for 10-15 reports), extract the following structured information.
+
+        After completing all your searches, output your findings as a JSON array wrapped in <json> tags at the very end of your response. For each technical report you should identify the following properties:
+
+        {{
+        "date": "publication date in YYYY-MM-DD format",
+        "download_url": "full URL of the report",
+        "source": "the technical report publisher (e.g., CheckPoint, Palo Alto Networks)",
+        "cve": "comma-separated CVE IDs mentioned in the report, or N/A",
+        "zero_day": "TRUE if a zero-day was exploited, FALSE if not, N/A if not mentioned",
+        "threat_actor": "name of the APT group or threat actor, or N/A",
+        "threat_country": "country the threat actor is attributed to, or N/A. The country name should be in 2-letter format (e.g., US, RU, CN)",
+        "victims": "countries being targeted, or N/A. Country names should strictly follow the 2-letter format (e.g., US, RU, CN)",
+        "attack_vector": "initial attack vectors and techniques used, or N/A. Group them into one of followings: Spear Phishing, Phishing, Watering Hole, Credential Reuse, Social Engineering, Exploit Vulnerability, Malicious Documents, Covert Channels, Drive-by Download, Removable Media, Website Equipping, Meta Data Monitoring.",
+        "malware": "specific malware, tool names, or software frameworks used in the attack from this report, or N/A",
+        "start_date": "start date of the attack campaign in YYYY-MM-DD format, or empty string if unknown. If the information is known till the month, approximate the date to be the 15th day of the month.",
+        "end_date": "end date of the attack campaign in YYYY-MM-DD format, or empty string if unknown. If the information is known till the month, approximate the date to be the 15th day of the month.",
+        "duration": "total duration of the campaign in days as a number, or N/A if unknown",
+        "target_sectors": "targeted sectors, or N/A. Group them into one of followings: Government and defense agencies, Corporations and Businesses, Financial institutions, Healthcare, Energy and utilities, Cloud/IoT services, Manufacturing, Education and research institutions, Media and entertainment companies, Critical infrastructure, Non-Governmental Organizations (NGOs) and Nonprofits, Individuals."
+        }}
+
+        Rules:
+        - Only include detailed technical APT incident reports (not news summaries or opinion pieces)
+        - Only include reports published strictly after {latest_date}
+        - Do NOT include any URL from the already-in-database list above
+        - Use N/A for any field where information is not available
+        - Output the complete JSON array inside <json> ... </json> tags at the end
+        """
+
+        client = anthropic.Anthropic(api_key=api_key)
+        message = client.messages.create(
+            model="claude-opus-4-8",
+            max_tokens=8192,
+            messages=[{"role": "user", "content": search_prompt}],
+            tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 15}],
+        )
+
+        response_text = "".join(
+            block.text for block in message.content if hasattr(block, "text")
+        )
+
+        json_match = re.search(r"<json>(.*?)</json>", response_text, re.DOTALL)
+        if json_match:
+            json_str = json_match.group(1).strip()
+        else:
+            json_match = re.search(r"\[.*\]", response_text, re.DOTALL)
+            if not json_match:
+                claude_jobs[job_id] = {
+                    "status": "error",
+                    "error": "Claude did not return structured results. Please try again.",
+                }
+                return
+            json_str = json_match.group()
+
+        json_str = re.sub(r"^```(?:json)?\n?", "", json_str.strip())
+        json_str = re.sub(r"\n?```$", "", json_str.strip()).strip()
+
+        try:
+            extracted_entries = json.loads(json_str)
+            if not isinstance(extracted_entries, list):
+                extracted_entries = [extracted_entries]
+        except json.JSONDecodeError:
+            claude_jobs[job_id] = {
+                "status": "error",
+                "error": "Failed to parse Claude's response. Please try again.",
+            }
+            return
+
+        # Resolve threat actor names and countries against the reference lookup
+        for item in extracted_entries:
+            if not isinstance(item, dict):
+                continue
+            actor_raw = _clean_value(item.get("threat_actor", ""), "").strip()
+            if actor_raw and actor_raw.lower() not in ("n/a", "not mentioned", ""):
+                match = threat_actor_lookup.get(actor_raw.lower())
+                if match:
+                    primary_name, country = match
+                    item["threat_actor"] = primary_name
+                    if country and country != "N/A":
+                        item["threat_country"] = country
+
+        added_entries = []
+        skipped = 0
+
+        with excel_lock:
+            df = read_apt_dataframe()
+            existing_urls = set(df["Download Url"].dropna().astype(str))
+            # Secondary dedup: same threat actor reported in the same month from a different URL
+            existing_actor_months = set()
+            for _, row in df.iterrows():
+                actor = str(row.get("Threat Actor", "") or "").strip().lower()
+                date = str(row.get("Date", "") or "").strip()
+                if actor and actor not in ("n/a", "not mentioned") and len(date) >= 7:
+                    existing_actor_months.add((actor, date[:7]))
+
+            for item in extracted_entries:
+                if not isinstance(item, dict):
+                    continue
+
+                url = _clean_value(item.get("download_url", ""), "")
+                if not url or url in existing_urls:
+                    skipped += 1
+                    continue
+
+                actor_key = _clean_value(item.get("threat_actor", ""), "").lower()
+                date_key = _clean_value(item.get("date", ""), "")[:7]
+                if (actor_key and actor_key not in ("n/a", "not mentioned")
+                        and date_key
+                        and (actor_key, date_key) in existing_actor_months):
+                    skipped += 1
+                    continue
+
+                entry = {
+                    "Date": _clean_value(item.get("date"), ""),
+                    "Download Url": url,
+                    "Source": _clean_value(item.get("source")),
+                    "CVE": _clean_value(item.get("cve")),
+                    "Zero-Day": _clean_value(item.get("zero_day")),
+                    "Threat Actor": _clean_value(item.get("threat_actor")),
+                    "Threat Country": _clean_value(item.get("threat_country")),
+                    "Victims": _clean_value(item.get("victims")),
+                    "New Start Date": _clean_value(item.get("start_date"), ""),
+                    "New End Date": _clean_value(item.get("end_date"), ""),
+                    "Duration": _clean_value(item.get("duration")),
+                    "AttackVector": _clean_value(item.get("attack_vector")),
+                    "Malware": _clean_value(item.get("malware")),
+                    "Target Sectors": _clean_value(item.get("target_sectors")),
+                }
+
+                if entry["Date"]:
+                    parsed = pd.to_datetime(entry["Date"], errors="coerce")
+                    entry["Date"] = "" if pd.isna(parsed) else parsed.strftime("%Y-%m-%d")
+
+                df = pd.concat(
+                    [df, pd.DataFrame([entry], columns=ENTRY_COLUMNS)],
+                    ignore_index=True,
+                )
+                existing_urls.add(url)
+                if actor_key and date_key:
+                    existing_actor_months.add((actor_key, date_key))
+                added_entries.append({
+                    "threatActor": entry["Threat Actor"],
+                    "url": url,
+                    "date": entry["Date"],
+                })
+
+            if added_entries:
+                write_apt_dataframe(df)
+
+        claude_jobs[job_id] = {
+            "status": "done",
+            "added": len(added_entries),
+            "skipped": skipped,
+            "entries": added_entries,
+        }
+
+    except anthropic.AuthenticationError:
+        claude_jobs[job_id] = {
+            "status": "error",
+            "error": "Invalid Claude API key. Please check your API key and try again.",
+        }
+    except anthropic.RateLimitError:
+        claude_jobs[job_id] = {
+            "status": "error",
+            "error": "Claude API rate limit exceeded. Please try again later.",
+        }
+    except anthropic.APIError as e:
+        claude_jobs[job_id] = {"status": "error", "error": f"Claude API error: {str(e)}"}
+    except Exception as e:
+        claude_jobs[job_id] = {"status": "error", "error": str(e)}
+
+
+@app.route('/run-claude', methods=['POST'])
+def run_claude_start():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
+
+    api_key = (payload.get("apiKey") or "").strip()
+    if not api_key:
+        return jsonify({"error": "Claude API key is required."}), 400
+
+    job_id = str(uuid.uuid4())
+    claude_jobs[job_id] = {"status": "running"}
+
+    thread = threading.Thread(target=run_claude_job, args=(job_id, api_key))
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({"jobId": job_id}), 202
+
+
+@app.route('/run-claude/<job_id>', methods=['GET'])
+def run_claude_status(job_id):
+    job = claude_jobs.get(job_id)
+    if job is None:
+        return jsonify({"error": "Job not found."}), 404
+    return jsonify(job), 200
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), debug=True, use_reloader=True)
