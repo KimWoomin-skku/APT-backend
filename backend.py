@@ -557,11 +557,15 @@ def run_claude_job(job_id):
         - Output the complete JSON array inside <json> ... </json> tags at the end
         """
 
+        cli_env = os.environ.copy()
+        cli_env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + cli_env.get("PATH", "")
+
         result = subprocess.run(
             ["claude", "-p", search_prompt, "--allowedTools", "WebSearch,WebFetch"],
             capture_output=True,
             text=True,
             timeout=300,
+            env=cli_env,
         )
 
         if result.returncode != 0:
