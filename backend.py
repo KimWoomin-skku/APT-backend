@@ -9,6 +9,7 @@ import threading
 import schedule
 import time
 import subprocess
+import shutil
 import pandas as pd
 from langchain_google_genai import GoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain.prompts import ChatPromptTemplate
@@ -19,6 +20,21 @@ from dotenv import load_dotenv
 from flask_cors import CORS
 
 load_dotenv()
+
+
+def _find_claude_cli():
+    candidates = [
+        shutil.which("claude"),
+        os.path.expanduser("~/.local/bin/claude"),
+        "/usr/local/bin/claude",
+        "/usr/bin/claude",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+CLAUDE_CLI = _find_claude_cli()
 
 app = Flask(__name__)
 CORS(app) 
@@ -557,15 +573,18 @@ def run_claude_job(job_id):
         - Output the complete JSON array inside <json> ... </json> tags at the end
         """
 
-        cli_env = os.environ.copy()
-        cli_env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + cli_env.get("PATH", "")
+        if not CLAUDE_CLI:
+            claude_jobs[job_id] = {
+                "status": "error",
+                "error": "Claude Code CLI not found. Make sure `claude` is installed and on PATH.",
+            }
+            return
 
         result = subprocess.run(
-            ["claude", "-p", search_prompt, "--allowedTools", "WebSearch,WebFetch"],
+            [CLAUDE_CLI, "-p", search_prompt, "--allowedTools", "WebSearch,WebFetch"],
             capture_output=True,
             text=True,
             timeout=300,
-            env=cli_env,
         )
 
         if result.returncode != 0:
@@ -696,11 +715,6 @@ def run_claude_job(job_id):
         claude_jobs[job_id] = {
             "status": "error",
             "error": "Claude Code timed out after 5 minutes. Try again.",
-        }
-    except FileNotFoundError:
-        claude_jobs[job_id] = {
-            "status": "error",
-            "error": "Claude Code CLI not found. Make sure `claude` is installed and on PATH.",
         }
     except Exception as e:
         claude_jobs[job_id] = {"status": "error", "error": str(e)}
