@@ -79,7 +79,26 @@ AUTOMATION_QUESTIONS = [
 last_commit_time = None
 existing_links = []
 new_links_added = []
-claude_jobs = {}
+
+_JOBS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".claude_jobs")
+os.makedirs(_JOBS_DIR, exist_ok=True)
+
+
+def _job_path(job_id):
+    return os.path.join(_JOBS_DIR, f"{job_id}.json")
+
+
+def _write_job(job_id, state):
+    with open(_job_path(job_id), "w") as f:
+        json.dump(state, f)
+
+
+def _read_job(job_id):
+    path = _job_path(job_id)
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
 
 
 def load_threat_actor_lookup():
@@ -574,10 +593,10 @@ def run_claude_job(job_id):
         """
 
         if not CLAUDE_CLI:
-            claude_jobs[job_id] = {
+            _write_job(job_id, {
                 "status": "error",
                 "error": "Claude Code CLI not found. Make sure `claude` is installed and on PATH.",
-            }
+            })
             return
 
         result = subprocess.run(
@@ -588,10 +607,10 @@ def run_claude_job(job_id):
         )
 
         if result.returncode != 0:
-            claude_jobs[job_id] = {
+            _write_job(job_id, {
                 "status": "error",
                 "error": result.stderr.strip() or "Claude Code returned a non-zero exit code.",
-            }
+            })
             return
 
         response_text = result.stdout
@@ -602,10 +621,10 @@ def run_claude_job(job_id):
         else:
             json_match = re.search(r"\[.*\]", response_text, re.DOTALL)
             if not json_match:
-                claude_jobs[job_id] = {
+                _write_job(job_id, {
                     "status": "error",
                     "error": "Claude did not return structured results. Please try again.",
-                }
+                })
                 return
             json_str = json_match.group()
 
@@ -617,10 +636,10 @@ def run_claude_job(job_id):
             if not isinstance(extracted_entries, list):
                 extracted_entries = [extracted_entries]
         except json.JSONDecodeError:
-            claude_jobs[job_id] = {
+            _write_job(job_id, {
                 "status": "error",
                 "error": "Failed to parse Claude's response. Please try again.",
-            }
+            })
             return
 
         # Resolve threat actor names and countries against the reference lookup
@@ -704,26 +723,26 @@ def run_claude_job(job_id):
             if added_entries:
                 write_apt_dataframe(df)
 
-        claude_jobs[job_id] = {
+        _write_job(job_id, {
             "status": "done",
             "added": len(added_entries),
             "skipped": skipped,
             "entries": added_entries,
-        }
+        })
 
     except subprocess.TimeoutExpired:
-        claude_jobs[job_id] = {
+        _write_job(job_id, {
             "status": "error",
             "error": "Claude Code timed out after 5 minutes. Try again.",
-        }
+        })
     except Exception as e:
-        claude_jobs[job_id] = {"status": "error", "error": str(e)}
+        _write_job(job_id, {"status": "error", "error": str(e)})
 
 
 @app.route('/run-claude', methods=['POST'])
 def run_claude_start():
     job_id = str(uuid.uuid4())
-    claude_jobs[job_id] = {"status": "running"}
+    _write_job(job_id, {"status": "running"})
 
     thread = threading.Thread(target=run_claude_job, args=(job_id,))
     thread.daemon = True
@@ -734,7 +753,7 @@ def run_claude_start():
 
 @app.route('/run-claude/<job_id>', methods=['GET'])
 def run_claude_status(job_id):
-    job = claude_jobs.get(job_id)
+    job = _read_job(job_id)
     if job is None:
         return jsonify({"error": "Job not found."}), 404
     return jsonify(job), 200
