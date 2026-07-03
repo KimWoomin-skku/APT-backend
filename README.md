@@ -57,17 +57,3 @@ The server starts on `http://localhost:8000`.
 | `POST` | `/extract-report` | Starts an async LLM extraction job for a URL or PDF |
 | `GET` | `/extract-report/<job_id>` | Polls the status of an extraction job |
 | `GET` | `/get-threat-country` | Returns country metadata |
-
-## Citation
-
-If you use this dataset or tool in your research, please cite:
-
-```bibtex
-@inproceedings{aptmap2025,
-  title     = {APT Map: A Longitudinal Study of Advanced Persistent Threats},
-  booktitle = {Proceedings of the ACM Conference on Computer and Communications Security (CCS)},
-  year      = {2025},
-  doi       = {10.1145/3719027.3765085},
-  note      = {Distinguished Paper Award}
-}
-```
