@@ -1034,13 +1034,13 @@ def _complete_llm(llm, api_key, prompt):
     elif llm == "gemini":
         import google.generativeai as genai
         genai.configure(api_key=api_key)
-        model = genai.GenerativeModel("gemini-2.0-flash")
+        model = genai.GenerativeModel("gemini-3.5-flash")
         resp = model.generate_content(prompt)
         return resp.text
     elif llm == "chatgpt":
         client = openai.OpenAI(api_key=api_key)
         resp = client.chat.completions.create(
-            model="gpt-4o",
+            model="gpt-5.5",
             messages=[{"role": "user", "content": prompt}],
             max_tokens=8000,
         )

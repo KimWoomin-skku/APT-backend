@@ -88,3 +88,4 @@ google-genai
 pypdf
 beautifulsoup4
 PyGithub
+openai
