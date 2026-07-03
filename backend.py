@@ -1,6 +1,8 @@
 from flask import Flask, jsonify, request
+import anthropic
 import requests
 import os
+import io
 import json
 import re
 import base64
@@ -9,8 +11,12 @@ import threading
 import schedule
 import time
 import subprocess
+import hashlib
 import shutil
+from datetime import datetime
 import pandas as pd
+import openai
+from github import Github, GithubException
 from langchain_google_genai import GoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -37,7 +43,11 @@ def _find_claude_cli():
 CLAUDE_CLI = _find_claude_cli()
 
 app = Flask(__name__)
-CORS(app) 
+CORS(app)
+
+GITHUB_TOKEN = os.environ.get('GITHUB_TOKEN', '')
+GITHUB_REPO = os.environ.get('GITHUB_REPO', 'xininny/APT-backend')
+GITHUB_EXCEL_PATH = 'APT MAP Data.xlsx'
 
 url = os.getenv("REPOSITORY_API")
 token = os.getenv("GITHUB_TOKEN")
@@ -63,7 +73,23 @@ ENTRY_COLUMNS = [
     "Malware",
     "Target Sectors",
 ]
-REQUIRED_ENTRY_COLUMNS = {"Date"}
+REQUIRED_ENTRY_COLUMNS = {"Date", "Source", "Download Url"}
+
+ALLOWED_ATTACK_VECTORS = {v.lower(): v for v in [
+    "Spear Phishing", "Phishing", "Watering Hole", "Credential Reuse",
+    "Social Engineering", "Exploit Vulnerability", "Malicious Documents",
+    "Covert Channels", "Drive-by Download", "Removable Media",
+    "Website Equipping", "Meta Data Monitoring",
+]}
+
+ALLOWED_TARGET_SECTORS = {v.lower(): v for v in [
+    "Government and Defense Agencies", "Corporations and Businesses",
+    "Education and Research Institutions", "Critical Infrastructure",
+    "Financial Institutions", "Individuals", "Media and Entertainment Companies",
+    "Non-Governmental Organizations (NGOs) and Nonprofits", "Manufacturing",
+    "Energy and Utilities", "Healthcare", "Cloud/IoT Services",
+]}
+
 TIMELINE_QUESTION_INDEX = 6
 AUTOMATION_QUESTIONS = [
     "Was a zero-day vulnerability used in this attack? Answer with TRUE or FALSE.",
@@ -472,18 +498,35 @@ def get_apt_data():
 
         if request.method == 'POST':
             entry_payload = payload.get("entry", payload)
-            entry, error = validate_entry_payload(entry_payload)
+            entry, error = _normalize_import_entry(entry_payload)
             if error:
                 return jsonify({"error": error}), 400
 
             with excel_lock:
                 df = read_apt_dataframe()
-                df = pd.concat([df, pd.DataFrame([entry], columns=ENTRY_COLUMNS)], ignore_index=True)
-                write_apt_dataframe(df)
-                created_entry = dataframe_to_records(df.tail(1), include_id=True)[0]
-                created_entry["id"] = str(len(df) - 1)
+            existing_keys = set()
+            for _, row in df.iterrows():
+                u = str(row.get("Download Url", "") or "")
+                d = str(row.get("Date", "") or "")[:7]
+                s = str(row.get("Source", "") or "").lower()
+                a = str(row.get("Threat Actor", "") or "").lower()
+                existing_keys.add((_normalize_url(u), d, s, a))
 
-            return jsonify(created_entry), 201
+            report_key = (
+                _normalize_url(entry.get("Download Url", "")),
+                str(entry.get("Date", ""))[:7],
+                str(entry.get("Source", "")).lower(),
+                str(entry.get("Threat Actor", "")).lower(),
+            )
+            if report_key in existing_keys:
+                return jsonify({"error": "A matching entry already exists in the dataset."}), 409
+
+            try:
+                pr_url = _create_entry_pr(entry)
+            except RuntimeError as e:
+                return jsonify({"error": str(e)}), 500
+
+            return jsonify({"prUrl": pr_url, "message": "Entry submitted for review."}), 202
 
         entry_id = payload.get("id")
 
@@ -757,6 +800,493 @@ def run_claude_status(job_id):
     if job is None:
         return jsonify({"error": "Job not found."}), 404
     return jsonify(job), 200
+
+
+# ---------------------------------------------------------------------------
+# Shared validation helpers
+# ---------------------------------------------------------------------------
+
+def _normalize_zero_day_value(value):
+    s = str(value).strip().upper() if value is not None else ""
+    if s in ("1", "TRUE"):
+        return "TRUE"
+    if s in ("0", "FALSE"):
+        return "FALSE"
+    return "N/A"
+
+
+def _normalize_url(url):
+    url = str(url).strip().lower()
+    for prefix in ("https://", "http://"):
+        if url.startswith(prefix):
+            url = url[len(prefix):]
+            break
+    if url.startswith("www."):
+        url = url[4:]
+    return url.rstrip("/")
+
+
+def _url_exists(url, timeout=10):
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; APTMap-Verifier/1.0)"}
+        resp = requests.head(url, headers=headers, timeout=timeout, allow_redirects=True)
+        if resp.status_code < 400:
+            return True
+        if resp.status_code in (405, 403, 406):
+            resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True)
+            resp.close()
+            return resp.status_code < 400
+        return False
+    except Exception:
+        return False
+
+
+def _normalize_import_entry(entry, partial=False):
+    """Validate and normalise an entry dict. Returns (cleaned_dict, error_str_or_None)."""
+    if not isinstance(entry, dict):
+        return None, "Entry must be a JSON object."
+
+    cleaned = {}
+
+    # Date
+    date_val = str(entry.get("Date", "") or "").strip()
+    if date_val:
+        parsed = pd.to_datetime(date_val, errors="coerce")
+        if pd.isna(parsed):
+            return None, f"Date '{date_val}' is not a valid date."
+        cleaned["Date"] = parsed.strftime("%Y-%m-%d")
+    elif not partial:
+        return None, "Date is required."
+    else:
+        cleaned["Date"] = ""
+
+    # Download Url
+    url_val = str(entry.get("Download Url", "") or "").strip()
+    if url_val:
+        if not re.match(r"^https?://", url_val, re.IGNORECASE):
+            return None, f"Download Url must start with http:// or https://."
+        cleaned["Download Url"] = url_val
+    elif not partial:
+        return None, "Download Url is required."
+    else:
+        cleaned["Download Url"] = ""
+
+    # Source
+    source_val = str(entry.get("Source", "") or "").strip()
+    if not source_val and not partial:
+        return None, "Source is required."
+    cleaned["Source"] = source_val or ""
+
+    # Simple string fields
+    for col in ("CVE", "Threat Actor", "Threat Country", "Victims", "Malware"):
+        v = str(entry.get(col, "") or "").strip()
+        cleaned[col] = v if v else "N/A"
+
+    # Zero-Day
+    cleaned["Zero-Day"] = _normalize_zero_day_value(entry.get("Zero-Day", "N/A"))
+
+    # Date range fields
+    for col in ("New Start Date", "New End Date"):
+        v = str(entry.get(col, "") or "").strip()
+        if v:
+            parsed = pd.to_datetime(v, errors="coerce")
+            cleaned[col] = "" if pd.isna(parsed) else parsed.strftime("%Y-%m-%d")
+        else:
+            cleaned[col] = ""
+
+    # Duration
+    dur = str(entry.get("Duration", "") or "").strip()
+    cleaned["Duration"] = dur if dur else "N/A"
+
+    # AttackVector — canonicalise against allowed list
+    av_raw = str(entry.get("AttackVector", "") or "").strip()
+    if av_raw and av_raw.upper() != "N/A":
+        parts = [p.strip() for p in re.split(r"[,;]+", av_raw) if p.strip()]
+        canonicalised = [ALLOWED_ATTACK_VECTORS.get(p.lower(), p) for p in parts]
+        cleaned["AttackVector"] = ", ".join(canonicalised)
+    else:
+        cleaned["AttackVector"] = "N/A"
+
+    # Target Sectors — canonicalise against allowed list
+    ts_raw = str(entry.get("Target Sectors", "") or "").strip()
+    if ts_raw and ts_raw.upper() != "N/A":
+        parts = [p.strip() for p in re.split(r"[,;]+", ts_raw) if p.strip()]
+        canonicalised = [ALLOWED_TARGET_SECTORS.get(p.lower(), p) for p in parts]
+        cleaned["Target Sectors"] = ", ".join(canonicalised)
+    else:
+        cleaned["Target Sectors"] = "N/A"
+
+    return cleaned, None
+
+
+# ---------------------------------------------------------------------------
+# LLM extraction helpers (for /extract-report)
+# ---------------------------------------------------------------------------
+
+_ENTRY_SCHEMA = """{
+  "date": "publication date in YYYY-MM-DD format",
+  "download_url": "full URL of the report",
+  "source": "the technical report publisher (e.g., CheckPoint, Palo Alto Networks)",
+  "cve": "comma-separated CVE IDs mentioned in the report, or N/A",
+  "zero_day": "TRUE if a zero-day was exploited, FALSE if not, N/A if not mentioned",
+  "threat_actor": "name of the APT group or threat actor, or N/A",
+  "threat_country": "country attributed to the threat actor in ISO 3166-1 alpha-2 format, e.g., US, RU, CN, or N/A",
+  "victims": "comma-separated victim countries in ISO 3166-1 alpha-2 format, e.g., US, RU, CN, or N/A",
+  "start_date": "earliest known discovery date of related activity in YYYY-MM-DD format, or empty string if unknown",
+  "end_date": "latest known discovery date of related activity in YYYY-MM-DD format, or empty string if unknown",
+  "duration": "total duration of the campaign in days as a number, or N/A if unknown",
+  "attack_vector": "initial attack vectors, or N/A. Use: Spear Phishing, Phishing, Watering Hole, Credential Reuse, Social Engineering, Exploit Vulnerability, Malicious Documents, Covert Channels, Drive-by Download, Removable Media, Website Equipping, Meta Data Monitoring.",
+  "malware": "specific malware or tool names used in the attack, or N/A",
+  "target_sectors": "targeted sectors, or N/A. Use: Government and Defense Agencies, Corporations and Businesses, Financial Institutions, Healthcare, Energy and Utilities, Cloud/IoT Services, Manufacturing, Education and Research Institutions, Media and Entertainment Companies, Critical Infrastructure, Non-Governmental Organizations (NGOs) and Nonprofits, Individuals."
+}"""
+
+
+def _parse_llm_json(text):
+    m = re.search(r"<json>(.*?)</json>", text, re.DOTALL)
+    if m:
+        raw = m.group(1).strip()
+    else:
+        m = re.search(r"```json\s*(.*?)```", text, re.DOTALL)
+        if m:
+            raw = m.group(1).strip()
+        else:
+            m = re.search(r"(\[.*\]|\{.*\})", text, re.DOTALL)
+            if not m:
+                return None
+            raw = m.group(1).strip()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def _map_llm_item_to_entry(item):
+    actor_raw = str(item.get("threat_actor", "") or "").strip()
+    country_raw = str(item.get("threat_country", "") or "").strip()
+    if actor_raw and actor_raw.lower() not in ("n/a", "not mentioned", ""):
+        match = threat_actor_lookup.get(actor_raw.lower())
+        if match:
+            actor_raw, country_raw = match[0], match[1]
+    return {
+        "Date": str(item.get("date", "") or "").strip(),
+        "Download Url": str(item.get("download_url", "") or "").strip(),
+        "Source": str(item.get("source", "") or "").strip(),
+        "CVE": str(item.get("cve", "") or "N/A").strip(),
+        "Zero-Day": str(item.get("zero_day", "") or "N/A").strip(),
+        "Threat Actor": actor_raw or "N/A",
+        "Threat Country": country_raw or "N/A",
+        "Victims": str(item.get("victims", "") or "N/A").strip(),
+        "New Start Date": str(item.get("start_date", "") or "").strip(),
+        "New End Date": str(item.get("end_date", "") or "").strip(),
+        "Duration": str(item.get("duration", "") or "N/A").strip(),
+        "AttackVector": str(item.get("attack_vector", "") or "N/A").strip(),
+        "Malware": str(item.get("malware", "") or "N/A").strip(),
+        "Target Sectors": str(item.get("target_sectors", "") or "N/A").strip(),
+    }
+
+
+def _extract_pdf_text(pdf_bytes):
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception as e:
+        raise RuntimeError(f"Could not extract PDF text: {e}")
+
+
+def _fetch_report_text(report_url):
+    try:
+        from bs4 import BeautifulSoup
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; APTMap/1.0)"}
+        resp = requests.get(report_url, headers=headers, timeout=30)
+        resp.raise_for_status()
+        ct = resp.headers.get("Content-Type", "")
+        if "pdf" in ct or report_url.lower().endswith(".pdf"):
+            return _extract_pdf_text(resp.content)
+        soup = BeautifulSoup(resp.content, "html.parser")
+        text = soup.get_text(" ", strip=True)
+        return text[:60000]
+    except Exception as e:
+        raise RuntimeError(f"Could not fetch report: {e}")
+
+
+def _build_extraction_prompt(report_text):
+    return (
+        "You are a cybersecurity analyst specializing in APT intelligence.\n"
+        "The following is the full text of ONE APT technical report. "
+        "Extract exactly one entry using the JSON schema below. "
+        "Return a single JSON object inside <json>...</json> tags. "
+        "Use N/A for unknown fields, empty string for unknown dates.\n\n"
+        f"Schema:\n{_ENTRY_SCHEMA}\n\n"
+        f"Report:\n{report_text}"
+    )
+
+
+def _complete_llm(llm, api_key, prompt):
+    if llm == "claude":
+        client = anthropic.Anthropic(api_key=api_key)
+        msg = client.messages.create(
+            model="claude-opus-4-8",
+            max_tokens=8000,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return msg.content[0].text
+    elif llm == "gemini":
+        import google.generativeai as genai
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel("gemini-2.0-flash")
+        resp = model.generate_content(prompt)
+        return resp.text
+    elif llm == "chatgpt":
+        client = openai.OpenAI(api_key=api_key)
+        resp = client.chat.completions.create(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=8000,
+        )
+        return resp.choices[0].message.content
+    else:
+        raise ValueError(f"Unknown LLM: {llm}")
+
+
+def extract_report_job(job_id, llm, api_key, source_type, url, pdf_bytes):
+    try:
+        if source_type == "pdf":
+            report_text = _extract_pdf_text(pdf_bytes)
+        else:
+            report_text = _fetch_report_text(url)
+
+        if not report_text.strip():
+            _write_job(job_id, {"status": "error", "error": "Could not extract any text from the report."})
+            return
+
+        response_text = _complete_llm(llm, api_key, _build_extraction_prompt(report_text))
+
+        obj = _parse_llm_json(response_text)
+        if obj is None:
+            preview = response_text[:200].replace("\n", " ")
+            _write_job(job_id, {"status": "error", "error": f"Model did not return valid JSON. Response preview: {preview}"})
+            return
+
+        item = obj[0] if isinstance(obj, list) else obj
+        entry = _map_llm_item_to_entry(item)
+
+        if source_type == "url" and not entry.get("Download Url"):
+            entry["Download Url"] = url
+
+        normalized, err = _normalize_import_entry(entry, partial=True)
+        final_entry = normalized if normalized else entry
+
+        _write_job(job_id, {"status": "done", "entry": final_entry})
+    except Exception as e:
+        _write_job(job_id, {"status": "error", "error": str(e)})
+
+
+@app.route("/extract-report", methods=["POST"])
+def extract_report_start():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
+
+    llm = payload.get("llm", "")
+    api_key = payload.get("apiKey", "").strip()
+    source_type = payload.get("sourceType", "")
+
+    if llm not in ("claude", "gemini", "chatgpt"):
+        return jsonify({"error": "llm must be one of: claude, gemini, chatgpt"}), 400
+    if not api_key:
+        return jsonify({"error": "apiKey is required."}), 400
+    if source_type not in ("url", "pdf"):
+        return jsonify({"error": "sourceType must be url or pdf"}), 400
+
+    url = None
+    pdf_bytes = None
+
+    if source_type == "url":
+        url = payload.get("url", "").strip()
+        if not re.match(r"^https?://", url, re.IGNORECASE):
+            return jsonify({"error": "url must start with http:// or https://"}), 400
+    else:
+        pdf_b64 = payload.get("pdfBase64", "")
+        if not pdf_b64:
+            return jsonify({"error": "pdfBase64 is required for PDF source."}), 400
+        try:
+            pdf_bytes = base64.b64decode(pdf_b64)
+        except Exception:
+            return jsonify({"error": "pdfBase64 is not valid base64."}), 400
+        if len(pdf_bytes) > 15 * 1024 * 1024:
+            return jsonify({"error": "PDF exceeds 15 MB limit."}), 400
+
+    job_id = str(uuid.uuid4())
+    _write_job(job_id, {"status": "running"})
+    t = threading.Thread(target=extract_report_job, args=(job_id, llm, api_key, source_type, url, pdf_bytes))
+    t.daemon = True
+    t.start()
+
+    return jsonify({"jobId": job_id}), 202
+
+
+@app.route("/extract-report/<job_id>", methods=["GET"])
+def extract_report_status(job_id):
+    job = _read_job(job_id)
+    if job is None:
+        return jsonify({"error": "Job not found."}), 404
+    return jsonify(job), 200
+
+
+# ---------------------------------------------------------------------------
+# Import JSON endpoint
+# ---------------------------------------------------------------------------
+
+@app.route("/import-apt-data", methods=["POST"])
+def import_apt_data():
+    try:
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            return jsonify({"error": "entries must be a non-empty array."}), 400
+
+        summary = {"added": 0, "skipped_duplicate": 0, "skipped_invalid": 0,
+                   "skipped_unreachable": 0, "errors": []}
+
+        with excel_lock:
+            df = read_apt_dataframe()
+
+        existing_keys = set()
+        for _, row in df.iterrows():
+            u = str(row.get("Download Url", "") or "")
+            d = str(row.get("Date", "") or "")[:7]
+            s = str(row.get("Source", "") or "").lower()
+            a = str(row.get("Threat Actor", "") or "").lower()
+            existing_keys.add((_normalize_url(u), d, s, a))
+
+        rows_to_add = []
+        for idx, raw in enumerate(raw_entries):
+            entry, error = _normalize_import_entry(raw)
+            if error:
+                summary["skipped_invalid"] += 1
+                summary["errors"].append({"index": idx, "error": error})
+                continue
+
+            report_key = (
+                _normalize_url(entry.get("Download Url", "")),
+                str(entry.get("Date", ""))[:7],
+                str(entry.get("Source", "")).lower(),
+                str(entry.get("Threat Actor", "")).lower(),
+            )
+            if report_key in existing_keys:
+                summary["skipped_duplicate"] += 1
+                continue
+
+            if not _url_exists(entry["Download Url"]):
+                summary["skipped_unreachable"] += 1
+                summary["errors"].append({"index": idx, "error": "URL is not reachable."})
+                continue
+
+            rows_to_add.append(entry)
+            existing_keys.add(report_key)
+
+        if rows_to_add:
+            with excel_lock:
+                df = read_apt_dataframe()
+                new_rows = pd.DataFrame(rows_to_add, columns=ENTRY_COLUMNS)
+                df = pd.concat([df, new_rows], ignore_index=True)
+                write_apt_dataframe(df)
+            summary["added"] = len(rows_to_add)
+
+        return jsonify(summary), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+# GitHub PR helpers
+# ---------------------------------------------------------------------------
+
+def _sanitize_branch_slug(text, max_len=40):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")
+    return slug[:max_len] or "entry"
+
+
+def _build_pr_body(entry):
+    rows = "\n".join(
+        f"| **{col}** | {str(entry.get(col, '')).replace('|', '&#124;')} |"
+        for col in ENTRY_COLUMNS
+    )
+    return f"""## New APT Entry Submission
+
+| Field | Value |
+|-------|-------|
+{rows}
+
+---
+*Submitted via APT Map*"""
+
+
+def _create_entry_pr(entry):
+    """
+    Using the server-side GITHUB_TOKEN, create a branch on the repo and open a PR
+    with the new entry for review. Token is stored in the server environment only;
+    the open-source code lets users verify it is only used to create PRs.
+    Returns the PR HTML URL.
+    """
+    if not GITHUB_TOKEN:
+        raise RuntimeError("GITHUB_TOKEN is not configured on the server.")
+
+    try:
+        g = Github(GITHUB_TOKEN)
+        repo = g.get_repo(GITHUB_REPO)
+    except GithubException as e:
+        raise RuntimeError(f"GitHub authentication failed: {e.data.get('message', str(e))}")
+
+    try:
+        gh_file = repo.get_contents(GITHUB_EXCEL_PATH, ref="main")
+        file_sha = gh_file.sha
+        excel_bytes = base64.b64decode(gh_file.content)
+    except GithubException as e:
+        raise RuntimeError(f"Could not read {GITHUB_EXCEL_PATH}: {e.data.get('message', str(e))}")
+
+    df = pd.read_excel(io.BytesIO(excel_bytes))
+    df = pd.concat([df, pd.DataFrame([entry], columns=ENTRY_COLUMNS)], ignore_index=True)
+    buf = io.BytesIO()
+    df.to_excel(buf, index=False)
+    new_excel_bytes = buf.getvalue()
+
+    date_slug = str(entry.get("Date", datetime.utcnow().strftime("%Y-%m-%d")))[:10]
+    actor_slug = _sanitize_branch_slug(entry.get("Threat Actor", "unknown"), 30)
+    branch_name = f"submission/{date_slug}-{actor_slug}-{uuid.uuid4().hex[:6]}"
+
+    try:
+        main_sha = repo.get_branch("main").commit.sha
+        repo.create_git_ref(f"refs/heads/{branch_name}", main_sha)
+    except GithubException as e:
+        raise RuntimeError(f"Could not create branch: {e.data.get('message', str(e))}")
+
+    try:
+        repo.update_file(
+            GITHUB_EXCEL_PATH,
+            f"Add entry: {entry.get('Threat Actor', 'unknown')} - {entry.get('Source', '')} ({date_slug})",
+            new_excel_bytes,
+            file_sha,
+            branch=branch_name,
+        )
+    except GithubException as e:
+        raise RuntimeError(f"Could not commit file: {e.data.get('message', str(e))}")
+
+    try:
+        pr = repo.create_pull(
+            title=f"New entry: {entry.get('Threat Actor', 'N/A')} - {entry.get('Source', 'N/A')} ({date_slug})",
+            body=_build_pr_body(entry),
+            head=branch_name,
+            base="main",
+        )
+    except GithubException as e:
+        raise RuntimeError(f"Could not create pull request: {e.data.get('message', str(e))}")
+
+    return pr.html_url
 
 
 if __name__ == "__main__":
